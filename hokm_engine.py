@@ -1,330 +1,141 @@
 
 import random
-from copy import deepcopy
 
-
-SUITS = ("hearts", "diamonds", "clubs", "spades")
-RANKS = ("2", "3", "4", "5", "6", "7", "8",
-         "9", "10", "J", "Q", "K", "A")
-
-RANK_VALUE = {rank: value for value, rank in enumerate(RANKS, 2)}
-
-TEAM_NAMES = {
-    0: "Team 1",
-    1: "Team 2"
-}
-
-
-class HokmError(Exception):
-    """Invalid game action."""
-    pass
+SUITS = ["دل", "خشت", "گشنیز", "پیک"]
+RANKS = ["۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹", "۱۰", "سرباز", "بی‌بی", "شاه", "آس"]
 
 
 class HokmGame:
-    """
-    Four-player Hokm engine.
+    def __init__(self, players):
+        if len(players) != 4 or len(set(players)) != 4:
+            raise ValueError("بازی به چهار بازیکن متفاوت نیاز دارد.")
 
-    Seats:
-        0 and 2 = Team 1
-        1 and 3 = Team 2
-
-    Each player receives five cards first.
-    The hakim chooses trump.
-    Then each player receives eight more cards.
-    """
-
-    def __init__(
-        self,
-        player_ids,
-        hakim_seat=0,
-        target_score=7,
-        seed=None
-    ):
-        if len(player_ids) != 4:
-            raise HokmError("Exactly four players are required.")
-
-        if len(set(player_ids)) != 4:
-            raise HokmError("Player IDs must be unique.")
-
-        if hakim_seat not in range(4):
-            raise HokmError("Invalid hakim seat.")
-
-        if target_score < 1:
-            raise HokmError("Invalid target score.")
-
-        self.player_ids = list(player_ids)
-        self.hakim_seat = hakim_seat
-        self.target_score = target_score
-        self.random = random.Random(seed)
-
-        self.match_scores = [0, 0]
-        self.hand_number = 1
-
-        self._start_hand()
-
-    @staticmethod
-    def _make_deck():
-        return [
+        self.players = list(players)
+        self.deck = [
             {"suit": suit, "rank": rank}
             for suit in SUITS
             for rank in RANKS
         ]
+        random.shuffle(self.deck)
 
-    @staticmethod
-    def _card_id(card):
-        return f'{card["rank"]}_{card["suit"]}'
+        self.hands = {player: [] for player in players}
+        self.hakem = players[0]
+        self.hakem_index = 0
+        self.trump = None
+        self.phase = "initial_deal"
+        self.current_turn = self.hakem
+        self.table = []
+        self.tricks = [0, 0]
+        self.scores = [0, 0]
+        self.hand_number = 1
 
-    def _start_hand(self):
-        self.deck = self._make_deck()
-        self.random.shuffle(self.deck)
-
-        self.hands = [[] for _ in range(4)]
-
-        # Initial five cards for every player.
+        # پنج کارت اول فقط به حاکم داده می‌شود.
         for _ in range(5):
-            for seat in range(4):
-                self.hands[seat].append(self.deck.pop())
+            self.hands[self.hakem].append(self.deck.pop())
 
-        self.trump_suit = None
-        self.trick_cards = []
-        self.tricks_won = [0, 0]
+        self.phase = "choose_trump"
 
-        self.current_turn = self.hakim_seat
-        self.trick_number = 1
-
-        self.status = "choosing_trump"
-        self.hand_winner = None
-        self.match_winner = None
-
-    def _seat_of(self, player_id):
-        try:
-            return self.player_ids.index(player_id)
-        except ValueError:
-            raise HokmError("Player is not in this game.")
-
-    @staticmethod
-    def _team_of(seat):
-        return seat % 2
-
-    def choose_trump(self, player_id, suit):
-        if self.status != "choosing_trump":
-            raise HokmError("Trump selection is not available.")
-
-        seat = self._seat_of(player_id)
-
-        if seat != self.hakim_seat:
-            raise HokmError("Only the hakim can choose trump.")
-
+    def choose_trump(self, player, suit):
+        if self.phase != "choose_trump":
+            raise ValueError("اکنون زمان انتخاب حکم نیست.")
+        if player != self.hakem:
+            raise ValueError("فقط حاکم می‌تواند حکم انتخاب کند.")
         if suit not in SUITS:
-            raise HokmError("Invalid trump suit.")
+            raise ValueError("خال انتخابی معتبر نیست.")
 
-        self.trump_suit = suit
+        self.trump = suit
 
-        # Deal the remaining eight cards to each player.
-        for _ in range(8):
-            for player_seat in range(4):
-                self.hands[player_seat].append(self.deck.pop())
+        # ۸ کارت باقی‌مانده به هر بازیکن داده می‌شود.
+        for other in self.players:
+            needed = 8 if other == self.hakem else 13
+            while len(self.hands[other]) < needed:
+                self.hands[other].append(self.deck.pop())
 
-        if self.deck:
-            raise HokmError("Deck distribution error.")
-
-        self.status = "playing"
-        self.current_turn = self.hakim_seat
-
+        self.phase = "playing"
+        self.current_turn = self.hakem
         return self.public_state()
 
-    def _valid_cards(self, seat):
-        hand = self.hands[seat]
+    def card_value(self, card):
+        return RANKS.index(card["rank"])
 
-        if not self.trick_cards:
-            return list(hand)
+    def play_card(self, player, card_index):
+        if self.phase != "playing":
+            raise ValueError("بازی هنوز شروع نشده است.")
+        if player != self.current_turn:
+            raise ValueError("نوبت شما نیست.")
 
-        lead_suit = self.trick_cards[0]["card"]["suit"]
+        hand = self.hands[player]
 
-        matching = [
-            card for card in hand
-            if card["suit"] == lead_suit
-        ]
+        if not isinstance(card_index, int) or not 0 <= card_index < len(hand):
+            raise ValueError("انتخاب کارت معتبر نیست.")
 
-        return matching if matching else list(hand)
+        card = hand[card_index]
 
-    def legal_cards(self, player_id):
-        seat = self._seat_of(player_id)
+        if self.table:
+            led_suit = self.table[0]["card"]["suit"]
+            has_led_suit = any(c["suit"] == led_suit for c in hand)
 
-        if self.status != "playing":
-            return []
+            if has_led_suit and card["suit"] != led_suit:
+                raise ValueError("باید از خال کارت اول بازی کنید.")
 
-        if seat != self.current_turn:
-            return []
+        hand.pop(card_index)
+        self.table.append({"player": player, "card": card})
 
-        return deepcopy(self._valid_cards(seat))
+        if len(self.table) < 4:
+            current_index = self.players.index(player)
+            self.current_turn = self.players[(current_index + 1) % 4]
+            return {"status": "card_played", "state": self.player_view(player)}
 
-    def play_card(self, player_id, card_id):
-        if self.status != "playing":
-            raise HokmError("The hand is not currently playing.")
+        winner = self._trick_winner()
+        winning_team = self.players.index(winner) % 2
+        self.tricks[winning_team] += 1
+        self.table = []
+        self.current_turn = winner
 
-        seat = self._seat_of(player_id)
-
-        if seat != self.current_turn:
-            raise HokmError("It is not this player's turn.")
-
-        hand = self.hands[seat]
-
-        selected = next(
-            (
-                card for card in hand
-                if self._card_id(card) == card_id
-            ),
-            None
-        )
-
-        if selected is None:
-            raise HokmError("Card is not in player's hand.")
-
-        legal = self._valid_cards(seat)
-
-        if selected not in legal:
-            raise HokmError("You must follow the leading suit.")
-
-        hand.remove(selected)
-
-        self.trick_cards.append({
-            "seat": seat,
-            "player_id": player_id,
-            "card": deepcopy(selected)
-        })
-
-        if len(self.trick_cards) == 4:
-            result = self._finish_trick()
-            return result
-
-        self.current_turn = (seat + 1) % 4
+        if self.tricks[0] == 7 or self.tricks[1] == 7:
+            self.scores[0] += self.tricks[0] == 7
+            self.scores[1] += self.tricks[1] == 7
+            self.phase = "hand_finished"
 
         return {
-            "event": "card_played",
-            "trick_complete": False,
-            "next_turn": self.player_ids[self.current_turn]
+            "status": "trick_finished",
+            "winner": winner,
+            "tricks": self.tricks[:],
+            "scores": self.scores[:],
+            "game_finished": self.phase == "hand_finished"
         }
 
-    def _card_strength(self, card, lead_suit):
-        if card["suit"] == self.trump_suit:
-            return (2, RANK_VALUE[card["rank"]])
+    def _trick_winner(self):
+        led_suit = self.table[0]["card"]["suit"]
 
-        if card["suit"] == lead_suit:
-            return (1, RANK_VALUE[card["rank"]])
+        def strength(item):
+            card = item["card"]
+            if card["suit"] == self.trump:
+                return (2, self.card_value(card))
+            if card["suit"] == led_suit:
+                return (1, self.card_value(card))
+            return (0, self.card_value(card))
 
-        return (0, RANK_VALUE[card["rank"]])
+        return max(self.table, key=strength)["player"]
 
-    def _finish_trick(self):
-        lead_suit = self.trick_cards[0]["card"]["suit"]
-
-        winning_play = max(
-            self.trick_cards,
-            key=lambda play: self._card_strength(
-                play["card"], lead_suit
-            )
-        )
-
-        winner_seat = winning_play["seat"]
-        winning_team = self._team_of(winner_seat)
-
-        self.tricks_won[winning_team] += 1
-
-        completed_trick = deepcopy(self.trick_cards)
-
-        self.trick_cards = []
-        self.trick_number += 1
-        self.current_turn = winner_seat
-
-        hand_finished = sum(self.tricks_won) == 13
-
-        if hand_finished:
-            self._finish_hand()
-
+    def player_view(self, player):
         return {
-            "event": "trick_complete",
-            "trick": completed_trick,
-            "winner": self.player_ids[winner_seat],
-            "winning_seat": winner_seat,
-            "winning_team": winning_team,
-            "tricks_won": list(self.tricks_won),
-            "hand_finished": hand_finished,
-            "hand_winner": self.hand_winner,
-            "match_winner": self.match_winner
+            "phase": self.phase,
+            "your_cards": self.hands[player][:],
+            "trump": self.trump,
+            "your_turn": self.current_turn == player,
+            "table": self.table[:],
+            "tricks": self.tricks[:],
+            "scores": self.scores[:]
         }
-
-    def _finish_hand(self):
-        if self.tricks_won[0] > self.tricks_won[1]:
-            winner = 0
-        else:
-            winner = 1
-
-        self.hand_winner = winner
-        self.match_scores[winner] += 1
-        self.status = "hand_finished"
-
-        if self.match_scores[winner] >= self.target_score:
-            self.status = "match_finished"
-            self.match_winner = winner
-
-    def start_next_hand(self, new_hakim_seat):
-        if self.status != "hand_finished":
-            raise HokmError("The current hand is not finished.")
-
-        if new_hakim_seat not in range(4):
-            raise HokmError("Invalid hakim seat.")
-
-        if self.match_winner is not None:
-            raise HokmError("The match is already finished.")
-
-        self.hakim_seat = new_hakim_seat
-        self.hand_number += 1
-        self._start_hand()
-
-        return self.public_state()
 
     def public_state(self):
         return {
-            "status": self.status,
-            "players": list(self.player_ids),
-            "hakim": self.player_ids[self.hakim_seat],
-            "hakim_seat": self.hakim_seat,
-            "trump_suit": self.trump_suit,
-            "current_turn": (
-                self.player_ids[self.current_turn]
-                if self.status == "playing"
-                else None
-            ),
-            "trick_number": self.trick_number,
-            "trick_cards": deepcopy(self.trick_cards),
-            "tricks_won": list(self.tricks_won),
-            "match_scores": list(self.match_scores),
-            "hand_number": self.hand_number,
-            "target_score": self.target_score,
-            "hand_winner": self.hand_winner,
-            "match_winner": self.match_winner
+            "phase": self.phase,
+            "hakem": self.hakem,
+            "trump": self.trump,
+            "players": self.players[:],
+            "current_turn": self.current_turn,
+            "tricks": self.tricks[:],
+            "scores": self.scores[:]
         }
-
-    def player_view(self, player_id):
-        seat = self._seat_of(player_id)
-
-        state = self.public_state()
-
-        # Only the requesting player receives their own cards.
-        state["your_cards"] = deepcopy(self.hands[seat])
-        state["your_seat"] = seat
-        state["your_team"] = self._team_of(seat)
-
-        if self.status == "choosing_trump":
-            state["can_choose_trump"] = (
-                seat == self.hakim_seat
-            )
-        else:
-            state["can_choose_trump"] = False
-
-        state["is_your_turn"] = (
-            self.status == "playing"
-            and seat == self.current_turn
-        )
-
-        return state
