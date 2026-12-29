@@ -1,53 +1,59 @@
 
 import os
-import secrets
 import asyncio
-from collections import defaultdict
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
-from supabase import create_client
 from auth import validate_telegram_init_data
+from game_manager import game_manager, RoomError
 
 app = FastAPI(title="Royal Club")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 
-if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY]):
-    raise RuntimeError("Server environment variables are missing")
-
-db = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
-
-rooms = {}
-quick_queue = []
-lock = asyncio.Lock()
-
-
-class RoomRequest(BaseModel):
+class CreateRoom(BaseModel):
     private: bool = False
 
 
-def make_code():
-    return str(secrets.randbelow(900000) + 100000)
+class JoinRoom(BaseModel):
+    room_code: str
 
 
-async def get_player(init_data):
+class TrumpChoice(BaseModel):
+    suit: str
+
+
+class CardMove(BaseModel):
+    card_id: str
+
+
+class NextHand(BaseModel):
+    hakim_seat: int
+
+
+async def authenticated_player(init_data):
     user = validate_telegram_init_data(init_data or "")
     if not user:
-        raise HTTPException(status_code=401, detail="Invalid Telegram login")
+        raise HTTPException(401, "Telegram authentication failed")
+    return int(user["id"])
 
-    player_id = int(user["id"])
-    username = user.get("username")
-    display_name = user.get("first_name", "Player")
 
-    result = db.table("players").upsert({
-        "telegram_id": player_id,
-        "username": username,
-        "display_name": display_name
-    }, on_conflict="telegram_id").execute()
+def handle_error(error):
+    raise HTTPException(400, str(error))
 
-    return player_id
+
+async def notify_room(code):
+    room = game_manager.rooms.get(code)
+    if room is None:
+        return
+
+    for player_id, socket in list(room.connections.items()):
+        try:
+            view = game_manager.get_player_view(room, player_id)
+            await socket.send_json({
+                "event": "state_update",
+                "data": view
+            })
+        except Exception:
+            room.connections.pop(player_id, None)
 
 
 @app.get("/")
@@ -62,112 +68,162 @@ async def health():
 
 @app.post("/rooms")
 async def create_room(
-    request: RoomRequest,
+    data: CreateRoom,
     x_telegram_init_data: str = Header(default="")
 ):
-    player_id = await get_player(x_telegram_init_data)
-
-    async with lock:
-        code = make_code()
-        while code in rooms:
-            code = make_code()
-
-        rooms[code] = {
-            "host": player_id,
-            "private": request.private,
-            "players": [player_id],
-            "status": "waiting"
-        }
-
-    return {"room_code": code, "players": 1}
+    player = await authenticated_player(x_telegram_init_data)
+    try:
+        return await game_manager.create_room(player, data.private)
+    except RoomError as error:
+        handle_error(error)
 
 
-@app.post("/rooms/{code}/join")
+@app.post("/rooms/join")
 async def join_room(
-    code: str,
+    data: JoinRoom,
     x_telegram_init_data: str = Header(default="")
 ):
-    player_id = await get_player(x_telegram_init_data)
-
-    async with lock:
-        room = rooms.get(code)
-
-        if not room:
-            raise HTTPException(404, "Room not found")
-
-        if room["status"] != "waiting":
-            raise HTTPException(409, "Game already started")
-
-        if player_id in room["players"]:
-            return {"joined": True, "players": len(room["players"])}
-
-        if len(room["players"]) >= 4:
-            raise HTTPException(409, "Room is full")
-
-        room["players"].append(player_id)
-
-    return {"joined": True, "players": len(room["players"])}
+    player = await authenticated_player(x_telegram_init_data)
+    try:
+        return await game_manager.join_room(data.room_code, player)
+    except RoomError as error:
+        handle_error(error)
 
 
 @app.post("/quick-match")
 async def quick_match(
     x_telegram_init_data: str = Header(default="")
 ):
-    player_id = await get_player(x_telegram_init_data)
+    player = await authenticated_player(x_telegram_init_data)
+    try:
+        return await game_manager.quick_match(player)
+    except RoomError as error:
+        handle_error(error)
 
-    async with lock:
-        if player_id in quick_queue:
-            return {"status": "searching"}
 
-        quick_queue.append(player_id)
+@app.get("/rooms/{code}")
+async def room_state(
+    code: str,
+    x_telegram_init_data: str = Header(default="")
+):
+    player = await authenticated_player(x_telegram_init_data)
+    try:
+        return await game_manager.get_view(code, player)
+    except RoomError as error:
+        handle_error(error)
 
-        if len(quick_queue) >= 4:
-            group = quick_queue[:4]
-            del quick_queue[:4]
 
-            code = make_code()
-            while code in rooms:
-                code = make_code()
+@app.post("/rooms/{code}/start")
+async def start_game(
+    code: str,
+    x_telegram_init_data: str = Header(default="")
+):
+    player = await authenticated_player(x_telegram_init_data)
+    try:
+        result = await game_manager.start_game(code, player)
+        await notify_room(code)
+        return result
+    except RoomError as error:
+        handle_error(error)
 
-            rooms[code] = {
-                "host": group[0],
-                "private": False,
-                "players": group,
-                "status": "waiting"
-            }
 
-            return {"status": "matched", "room_code": code}
+@app.post("/rooms/{code}/trump")
+async def choose_trump(
+    code: str,
+    data: TrumpChoice,
+    x_telegram_init_data: str = Header(default="")
+):
+    player = await authenticated_player(x_telegram_init_data)
+    try:
+        result = await game_manager.choose_trump(
+            code, player, data.suit
+        )
+        await notify_room(code)
+        return result
+    except RoomError as error:
+        handle_error(error)
 
-    return {"status": "searching"}
+
+@app.post("/rooms/{code}/play")
+async def play_card(
+    code: str,
+    data: CardMove,
+    x_telegram_init_data: str = Header(default="")
+):
+    player = await authenticated_player(x_telegram_init_data)
+    try:
+        result = await game_manager.play_card(
+            code, player, data.card_id
+        )
+        await notify_room(code)
+        return result
+    except RoomError as error:
+        handle_error(error)
+
+
+@app.post("/rooms/{code}/next-hand")
+async def next_hand(
+    code: str,
+    data: NextHand,
+    x_telegram_init_data: str = Header(default="")
+):
+    player = await authenticated_player(x_telegram_init_data)
+    try:
+        result = await game_manager.next_hand(
+            code, player, data.hakim_seat
+        )
+        await notify_room(code)
+        return result
+    except RoomError as error:
+        handle_error(error)
 
 
 @app.websocket("/ws/{code}")
 async def room_socket(websocket: WebSocket, code: str):
-    await websocket.accept()
+    init_data = websocket.query_params.get("init_data", "")
+    user = validate_telegram_init_data(init_data)
+
+    if not user:
+        await websocket.close(code=1008)
+        return
+
+    player = int(user["id"])
 
     try:
-        room = rooms.get(code)
-
-        if not room:
-            await websocket.send_json({"error": "Room not found"})
-            await websocket.close()
+        room = game_manager.rooms.get(code)
+        if room is None or player not in room.players:
+            await websocket.close(code=1008)
             return
 
+        await websocket.accept()
+        await game_manager.attach_connection(code, player, websocket)
+
+        view = await game_manager.get_view(code, player)
         await websocket.send_json({
-            "event": "room_info",
-            "players": len(room["players"]),
-            "status": room["status"]
+            "event": "connected",
+            "data": view
         })
+
+        await notify_room(code)
 
         while True:
             message = await websocket.receive_json()
 
-            # Game actions will be validated and handled by
-            # the authoritative game engine in the next stage.
-            await websocket.send_json({
-                "event": "received",
-                "message": "Action received"
-            })
+            if message.get("action") == "refresh":
+                view = await game_manager.get_view(code, player)
+                await websocket.send_json({
+                    "event": "state_update",
+                    "data": view
+                })
 
-    except WebSocketDisconnect:
-        pass
+            elif message.get("action") == "ping":
+                await websocket.send_json({"event": "pong"})
+
+    except (WebSocketDisconnect, RuntimeError):
+        await game_manager.disconnect(code, player)
+        await notify_room(code)
+
+    except RoomError:
+        await websocket.close(code=1008)
+
+
