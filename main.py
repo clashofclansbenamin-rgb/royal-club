@@ -2,131 +2,136 @@
 import os
 import random
 import asyncio
-from collections import defaultdict
-
+import secrets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 app = FastAPI(title="Royal Club")
 
 rooms = {}
+rooms_lock = asyncio.Lock()
 
 SUITS = ["hearts", "diamonds", "clubs", "spades"]
 RANKS = ["2", "3", "4", "5", "6", "7", "8",
          "9", "10", "J", "Q", "K", "A"]
 
-RANK_VALUE = {r: i for i, r in enumerate(RANKS)}
+VALUE = {r: i for i, r in enumerate(RANKS)}
 
 
-class HokmGame:
+class Game:
     def __init__(self):
-        self.deck = [
+        deck = [
             {"suit": s, "rank": r}
             for s in SUITS for r in RANKS
         ]
-        random.shuffle(self.deck)
+        random.shuffle(deck)
 
         self.hands = [
-            self.deck[i * 13:(i + 1) * 13]
+            deck[i * 13:(i + 1) * 13]
             for i in range(4)
         ]
 
         self.trump = None
+        self.hakem = 0
         self.turn = 0
-        self.leader = 0
-        self.current_trick = []
+        self.trick = []
         self.scores = [0, 0]
         self.trick_number = 0
         self.finished = False
 
     def choose_trump(self, player, suit):
-        if player != 0:
+        if player != self.hakem:
             return False
-        if suit not in SUITS or self.trump is not None:
+        if self.trump is not None or suit not in SUITS:
             return False
-
         self.trump = suit
         return True
 
-    def play_card(self, player, card_index):
+    def play(self, player, index):
         if self.finished or self.trump is None:
-            return False, "Game is not ready"
+            return False, "بازی آماده نیست"
 
         if player != self.turn:
-            return False, "Not your turn"
+            return False, "نوبت شما نیست"
 
-        if not isinstance(card_index, int):
-            return False, "Invalid card"
-
-        if not 0 <= card_index < len(self.hands[player]):
-            return False, "Invalid card"
+        if type(index) is not int:
+            return False, "شماره کارت نامعتبر است"
 
         hand = self.hands[player]
-        card = hand[card_index]
 
-        if self.current_trick:
-            lead_suit = self.current_trick[0]["card"]["suit"]
+        if not 0 <= index < len(hand):
+            return False, "کارت نامعتبر است"
 
-            has_lead = any(
-                c["suit"] == lead_suit for c in hand
-            )
+        card = hand[index]
 
-            if has_lead and card["suit"] != lead_suit:
-                return False, "You must follow the suit"
+        if self.trick:
+            lead = self.trick[0]["card"]["suit"]
 
-        hand.pop(card_index)
+            if any(c["suit"] == lead for c in hand):
+                if card["suit"] != lead:
+                    return False, "باید از خال شروع‌شده بازی کنید"
 
-        self.current_trick.append({
+        hand.pop(index)
+
+        self.trick.append({
             "player": player,
             "card": card
         })
 
-        self.turn = (self.turn + 1) % 4
+        if len(self.trick) < 4:
+            self.turn = (self.turn + 1) % 4
+            return True, "کارت ثبت شد"
 
-        if len(self.current_trick) == 4:
-            winner = self.get_trick_winner()
-            self.scores[winner % 2] += 1
-            self.leader = winner
-            self.turn = winner
-            self.current_trick = []
-            self.trick_number += 1
+        lead = self.trick[0]["card"]["suit"]
 
-            if self.trick_number == 13:
-                self.finished = True
-
-            return True, {
-                "trick_winner": winner,
-                "scores": self.scores,
-                "finished": self.finished
-            }
-
-        return True, {"next_turn": self.turn}
-
-    def get_trick_winner(self):
-        lead_suit = self.current_trick[0]["card"]["suit"]
-
-        def card_power(item):
+        def power(item):
             card = item["card"]
-
             if card["suit"] == self.trump:
-                return (2, RANK_VALUE[card["rank"]])
+                return (2, VALUE[card["rank"]])
+            if card["suit"] == lead:
+                return (1, VALUE[card["rank"]])
+            return (0, VALUE[card["rank"]])
 
-            if card["suit"] == lead_suit:
-                return (1, RANK_VALUE[card["rank"]])
+        winner = max(self.trick, key=power)["player"]
 
-            return (0, RANK_VALUE[card["rank"]])
+        self.scores[winner % 2] += 1
+        self.trick_number += 1
+        self.trick = []
+        self.turn = winner
 
-        return max(
-            self.current_trick,
-            key=card_power
-        )["player"]
+        if self.trick_number == 13:
+            self.finished = True
+
+        return True, {
+            "winner": winner,
+            "scores": self.scores,
+            "finished": self.finished
+        }
+
+    def view(self, player):
+        return {
+            "your_seat": player,
+            "your_cards": self.hands[player],
+            "trump": self.trump,
+            "hakem": self.hakem,
+            "turn": self.turn,
+            "trick": self.trick,
+            "scores": self.scores,
+            "trick_number": self.trick_number,
+            "finished": self.finished
+        }
+
+
+def new_room():
+    code = secrets.token_hex(3).upper()
+    return {
+        "players": {},
+        "game": None
+    }, code
 
 
 @app.get("/")
 async def home():
-    return {
-        "status": "online",
-        "game": "Royal Club Hokm"
-    }
+    return {"status": "online", "game": "Royal Club"}
 
 
 @app.get("/health")
@@ -134,27 +139,42 @@ async def health():
     return {"ok": True}
 
 
-@app.websocket("/ws/{room_code}/{player_id}")
-async def game_socket(
-    websocket: WebSocket,
-    room_code: str,
-    player_id: int
-):
-    if player_id not in range(4):
-        await websocket.close(code=1008)
-        return
+@app.post("/rooms")
+async def create_room():
+    async with rooms_lock:
+        while True:
+            room, code = new_room()
+            if code not in rooms:
+                rooms[code] = room
+                return {"room_code": code}
 
+
+@app.websocket("/ws/{room_code}")
+async def connect(websocket: WebSocket, room_code: str):
     await websocket.accept()
 
-    room = rooms.setdefault(room_code, {
-        "game": None,
-        "connections": {}
-    })
+    async with rooms_lock:
+        room = rooms.get(room_code)
 
-    room["connections"][player_id] = websocket
+        if room is None:
+            await websocket.send_json({"error": "اتاق پیدا نشد"})
+            await websocket.close()
+            return
 
-    if len(room["connections"]) == 4 and room["game"] is None:
-        room["game"] = HokmGame()
+        if len(room["players"]) >= 4:
+            await websocket.send_json({"error": "اتاق پر است"})
+            await websocket.close()
+            return
+
+        seat = next(
+            i for i in range(4)
+            if i not in room["players"]
+        )
+
+        room["players"][seat] = websocket
+
+        if len(room["players"]) == 4:
+            room["game"] = Game()
 
     try:
         while True:
@@ -163,7 +183,7 @@ async def game_socket(
 
             if game is None:
                 await websocket.send_json({
-                    "error": "Waiting for four players"
+                    "error": "منتظر چهار بازیکن هستیم"
                 })
                 continue
 
@@ -171,23 +191,34 @@ async def game_socket(
 
             if action == "choose_trump":
                 success = game.choose_trump(
-                    player_id, data.get("suit")
+                    seat, data.get("suit")
                 )
                 result = {"success": success}
 
             elif action == "play_card":
-                success, message = game.play_card(
-                    player_id, data.get("card_index")
+                success, message = game.play(
+                    seat, data.get("card_index")
                 )
                 result = {
                     "success": success,
-                    "result": message
+                    "message": message
                 }
 
             else:
-                result = {"error": "Unknown action"}
+                result = {"error": "دستور ناشناخته"}
 
-            await websocket.send_json(result)
+            for player_id, connection in list(
+                room["players"].items()
+            ):
+                try:
+                    await connection.send_json({
+                        "event": "game_update",
+                        "result": result,
+                        "state": game.view(player_id)
+                    })
+                except Exception:
+                    pass
 
     except WebSocketDisconnect:
-        room["connections"].pop(player_id, None)
+        async with rooms_lock:
+            room["players"].pop(seat, None)
