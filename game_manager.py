@@ -51,19 +51,16 @@ class GameManager:
     async def join_room(self, code, player_id):
         async with self.lock:
             room = self.rooms.get(code)
-
             if room is None:
-                raise RoomError("Room not found.")
+                raise RoomError("اتاق پیدا نشد.")
 
             async with room.lock:
                 if room.status != "waiting":
-                    raise RoomError("Game has already started.")
-
+                    raise RoomError("بازی شروع شده است.")
                 if player_id in room.players:
                     return self.room_info(room)
-
                 if len(room.players) >= 4:
-                    raise RoomError("Room is full.")
+                    raise RoomError("اتاق پر است.")
 
                 room.players.append(player_id)
                 return self.room_info(room)
@@ -106,25 +103,19 @@ class GameManager:
 
             return {
                 "status": "matched",
-                "room_code": code,
-                "players": group
+                "room_code": code
             }
 
     async def start_game(self, code, player_id):
-        room = self.rooms.get(code)
-
-        if room is None:
-            raise RoomError("Room not found.")
+        room = self._get_room(code)
 
         async with room.lock:
             if player_id != room.host_id:
-                raise RoomError("Only the room host can start.")
-
+                raise RoomError("فقط سازنده اتاق می‌تواند بازی را شروع کند.")
             if room.status != "waiting":
-                raise RoomError("Room is not waiting.")
-
+                raise RoomError("اتاق در وضعیت انتظار نیست.")
             if len(room.players) != 4:
-                raise RoomError("Four players are required.")
+                raise RoomError("برای شروع به چهار بازیکن نیاز است.")
 
             room.game = HokmGame(
                 player_ids=room.players,
@@ -132,17 +123,14 @@ class GameManager:
             )
             room.status = "choosing_trump"
 
-            return {
-                "status": room.status,
-                "game": room.game.player_view(player_id)
-            }
+            return self.get_player_view(room, player_id)
 
     async def choose_trump(self, code, player_id, suit):
-        room = self._get_playing_room(code)
+        room = self._get_room(code)
 
         async with room.lock:
             if room.game is None:
-                raise RoomError("Game not started.")
+                raise RoomError("بازی هنوز شروع نشده است.")
 
             try:
                 room.game.choose_trump(player_id, suit)
@@ -153,21 +141,18 @@ class GameManager:
             return self.get_player_view(room, player_id)
 
     async def play_card(self, code, player_id, card_id):
-        room = self._get_playing_room(code)
+        room = self._get_room(code)
 
         async with room.lock:
             if room.game is None:
-                raise RoomError("Game not started.")
+                raise RoomError("بازی هنوز شروع نشده است.")
 
             try:
                 result = room.game.play_card(player_id, card_id)
             except HokmError as exc:
                 raise RoomError(str(exc)) from exc
 
-            if room.game.status == "hand_finished":
-                room.status = "hand_finished"
-            elif room.game.status == "match_finished":
-                room.status = "match_finished"
+            room.status = room.game.status
 
             return {
                 "result": result,
@@ -175,14 +160,13 @@ class GameManager:
             }
 
     async def next_hand(self, code, player_id, hakim_seat):
-        room = self._get_playing_room(code)
+        room = self._get_room(code)
 
         async with room.lock:
             if player_id != room.host_id:
-                raise RoomError("Only host can start the next hand.")
-
+                raise RoomError("فقط سازنده اتاق می‌تواند دور بعد را شروع کند.")
             if room.game is None:
-                raise RoomError("Game not started.")
+                raise RoomError("بازی هنوز شروع نشده است.")
 
             try:
                 room.game.start_next_hand(hakim_seat)
@@ -193,7 +177,7 @@ class GameManager:
             return self.get_player_view(room, player_id)
 
     async def get_view(self, code, player_id):
-        room = self._get_playing_room(code)
+        room = self._get_room(code)
 
         async with room.lock:
             return self.get_player_view(room, player_id)
@@ -201,25 +185,22 @@ class GameManager:
     @staticmethod
     def get_player_view(room, player_id):
         if player_id not in room.players:
-            raise RoomError("Player is not in this room.")
+            raise RoomError("شما عضو این اتاق نیستید.")
 
-        if room.game is None:
-            return {
-                "room": GameManager.room_info(room),
-                "your_seat": room.players.index(player_id)
-            }
-
-        return {
+        result = {
             "room": GameManager.room_info(room),
-            "game": room.game.player_view(player_id)
+            "your_seat": room.players.index(player_id)
         }
 
-    def _get_playing_room(self, code):
+        if room.game is not None:
+            result["game"] = room.game.player_view(player_id)
+
+        return result
+
+    def _get_room(self, code):
         room = self.rooms.get(code)
-
         if room is None:
-            raise RoomError("Room not found.")
-
+            raise RoomError("اتاق پیدا نشد.")
         return room
 
     @staticmethod
@@ -234,63 +215,42 @@ class GameManager:
         }
 
     async def leave_room(self, code, player_id):
-        async with self.lock:
-            room = self.rooms.get(code)
+        room = self._get_room(code)
 
-            if room is None:
+        async with room.lock:
+            if room.status != "waiting":
+                raise RoomError("در زمان بازی نمی‌توان اتاق را ترک کرد.")
+            if player_id not in room.players:
                 return False
 
-            async with room.lock:
-                if room.status != "waiting":
-                    raise RoomError(
-                        "Players cannot leave an active game yet."
-                    )
+            room.players.remove(player_id)
 
-                if player_id not in room.players:
-                    return False
-
-                room.players.remove(player_id)
-
-                if not room.players:
-                    del self.rooms[code]
-                    return True
-
-                if room.host_id == player_id:
-                    room.host_id = room.players[0]
-
+            if not room.players:
+                self.rooms.pop(code, None)
                 return True
+
+            if room.host_id == player_id:
+                room.host_id = room.players[0]
+
+            return True
+
+    async def attach_connection(self, code, player_id, websocket):
+        room = self._get_room(code)
+
+        async with room.lock:
+            if player_id not in room.players:
+                raise RoomError("شما عضو این اتاق نیستید.")
+            room.connections[player_id] = websocket
+            return True
 
     async def disconnect(self, code, player_id):
         room = self.rooms.get(code)
-
         if room is None:
             return False
 
         async with room.lock:
             room.connections.pop(player_id, None)
             return True
-
-    async def attach_connection(self, code, player_id, websocket):
-        room = self._get_playing_room(code)
-
-        async with room.lock:
-            if player_id not in room.players:
-                raise RoomError("Player is not in this room.")
-
-            room.connections[player_id] = websocket
-            return True
-
-    async def broadcast(self, room, event):
-        disconnected = []
-
-        for player_id, websocket in list(room.connections.items()):
-            try:
-                await websocket.send_json(event)
-            except Exception:
-                disconnected.append(player_id)
-
-        for player_id in disconnected:
-            room.connections.pop(player_id, None)
 
 
 game_manager = GameManager()
